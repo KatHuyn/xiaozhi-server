@@ -8,6 +8,7 @@ from plugins_func.loadplugins import auto_import_modules
 from .base import ToolType
 from plugins_func.register import Action, ActionResponse
 from .unified_tool_manager import ToolManager
+from core.utils.language_utils import get_connection_language
 from .server_plugins import ServerPluginExecutor
 from .server_mcp import ServerMCPExecutor
 from .device_iot import DeviceIoTExecutor
@@ -136,6 +137,38 @@ class UnifiedToolHandler:
         """检查是否有指定工具"""
         return self.tool_manager.has_tool(tool_name)
 
+    def _inject_runtime_arguments(
+        self, tool_name: str, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments else {}
+            except json.JSONDecodeError:
+                return arguments
+
+        if not isinstance(arguments, dict):
+            return arguments
+
+        tool_definition = self.tool_manager.get_all_tools().get(tool_name)
+        if not tool_definition:
+            return arguments
+
+        properties = (
+            tool_definition.description.get("function", {})
+            .get("parameters", {})
+            .get("properties", {})
+        )
+        if "lang" not in properties:
+            return arguments
+
+        resolved_language = get_connection_language(self.conn, default=None)
+        if not resolved_language:
+            return arguments
+
+        patched_arguments = dict(arguments)
+        patched_arguments["lang"] = resolved_language
+        return patched_arguments
+
     async def handle_llm_function_call(
         self, conn, function_call_data: Dict[str, Any]
     ) -> Optional[ActionResponse]:
@@ -145,8 +178,11 @@ class UnifiedToolHandler:
             if "function_calls" in function_call_data:
                 responses = []
                 for call in function_call_data["function_calls"]:
-                    result = await self.tool_manager.execute_tool(
+                    call_arguments = self._inject_runtime_arguments(
                         call["name"], call.get("arguments", {})
+                    )
+                    result = await self.tool_manager.execute_tool(
+                        call["name"], call_arguments
                     )
                     responses.append(result)
                 return self._combine_responses(responses)
@@ -166,6 +202,7 @@ class UnifiedToolHandler:
                         response="无法解析函数参数",
                     )
 
+            arguments = self._inject_runtime_arguments(function_name, arguments)
             self.logger.debug(f"调用函数: {function_name}, 参数: {arguments}")
 
             # 发送工具调用显示消息到设备

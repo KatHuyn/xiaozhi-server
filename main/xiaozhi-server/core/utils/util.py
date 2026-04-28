@@ -1,5 +1,5 @@
-import re
 import os
+import re
 import json
 import copy
 import wave
@@ -105,6 +105,9 @@ def write_json_file(file_path, data):
 
 
 def remove_punctuation_and_length(text):
+    if not text:
+        return 0, ""
+
     # 全角符号和半角符号的Unicode范围
     full_width_punctuations = (
         "！＂＃＄％＆＇（）＊＋，－。／：；＜＝＞？＠［＼］＾＿｀｛｜｝～"
@@ -125,7 +128,21 @@ def remove_punctuation_and_length(text):
         ]
     )
 
-    if result == "Yeah":
+    normalized = result.casefold()
+
+    # Ignore obvious ASR fillers/hallucinations so they don't reach the LLM.
+    if not normalized:
+        return 0, ""
+    has_latin = bool(re.search(r"[A-Za-z]", result))
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", result))
+    has_kana = bool(re.search(r"[\u3040-\u30ff]", result))
+    has_hangul = bool(re.search(r"[\uac00-\ud7af]", result))
+    script_groups = sum([has_latin, has_cjk, has_kana, has_hangul])
+    if script_groups >= 2:
+        return 0, ""
+    if len(set(normalized)) == 1 and len(normalized) >= 3:
+        return 0, ""
+    if normalized in {"yeah", "the", "um", "uh", "hmm", "or", "bonk", "call"}:
         return 0, ""
     return len(result), result
 
@@ -597,7 +614,7 @@ def validate_mcp_endpoint(mcp_endpoint: str) -> bool:
 
     return True
 
-def get_system_error_response(config: dict) -> str:
+def get_system_error_response(config: dict, language: str | None = None) -> str:
     """获取系统错误时的回复
 
     Args:
@@ -606,4 +623,6 @@ def get_system_error_response(config: dict) -> str:
     Returns:
         str: 系统错误时的回复
     """
-    return config.get("system_error_response", "主人，小智现在有点忙，我们稍后再试吧。")
+    from core.utils.language_utils import get_system_error_response_text
+
+    return get_system_error_response_text(config, language)

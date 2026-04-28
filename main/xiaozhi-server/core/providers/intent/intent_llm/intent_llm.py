@@ -6,6 +6,7 @@ from ..base import IntentProviderBase
 from plugins_func.functions.play_music import initialize_music_handler
 from config.logger import setup_logging
 from core.utils.util import get_system_error_response
+from core.utils.language_utils import get_connection_language
 import re
 import json
 import hashlib
@@ -75,6 +76,7 @@ class IntentProvider(IntentProviderBase):
             "2. 检查是否为上述基础信息查询（时间、日期等），如是则返回result_for_context\n"
             "3. 从可用函数列表中选择最匹配的函数\n"
             "4. 如果找到匹配的函数，生成对应的function_call 格式\n"
+            "4.1 如果该函数包含 lang 参数，必须把它设置为用户当前这句话的语言 code，不要偷懒写死成 zh_CN\n"
             '5. 如果没有找到匹配的函数，返回{"function_call": {"name": "continue_chat"}}\n\n'
             "返回格式要求：\n"
             "1. 必须返回纯JSON格式，不要包含任何其他文字\n"
@@ -120,7 +122,9 @@ class IntentProvider(IntentProviderBase):
         )
         return prompt
 
-    def replyResult(self, text: str, original_text: str):
+    def replyResult(
+        self, text: str, original_text: str, language: str | None = None
+    ):
         try:
             llm_result = self.llm.response_no_stream(
                 system_prompt=text,
@@ -130,7 +134,7 @@ class IntentProvider(IntentProviderBase):
             return llm_result
         except Exception as e:
             logger.bind(tag=TAG).error(f"Error in generating reply result: {e}")
-            return get_system_error_response(self.config)
+            return get_system_error_response(self.config, language)
 
     async def detect_intent(
         self, conn: "ConnectionHandler", dialogue_history: List[Dict], text: str
@@ -189,6 +193,12 @@ class IntentProvider(IntentProviderBase):
 
         # 构建用户对话历史的提示
         msgStr = ""
+        current_language = get_connection_language(conn, default=None)
+        if current_language:
+            msgStr += f"User latest utterance language code: {current_language}\n"
+            raw_asr_language = getattr(conn, "current_asr_language", None)
+            if raw_asr_language:
+                msgStr += f"User latest utterance language label: {raw_asr_language}\n"
 
         # 获取最近的对话历史
         start_idx = max(0, len(dialogue_history) - self.history_count)

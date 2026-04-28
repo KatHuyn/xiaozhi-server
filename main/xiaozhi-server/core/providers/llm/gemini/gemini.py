@@ -1,19 +1,45 @@
-import os, json, uuid
+import json
+import os
+import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import requests
 from google import generativeai as genai
-from google.generativeai import types, GenerationConfig
-
-from core.providers.llm.base import LLMProviderBase
-from core.utils.util import check_model_key
-from config.logger import setup_logging
+from google.generativeai import GenerationConfig, types
 from google.generativeai.types import GenerateContentResponse
 from requests import RequestException
 
+from config.logger import setup_logging
+from core.providers.llm.base import LLMProviderBase
+from core.utils.util import check_model_key
+
 log = setup_logging()
 TAG = __name__
+DEFAULT_MODEL_NAME = "gemini-2.5-flash"
+DEFAULT_FALLBACK_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+]
+DEFAULT_TEMPERATURE = 0.2
+DEFAULT_TOP_P = 0.8
+DEFAULT_TOP_K = 20
+DEFAULT_MAX_OUTPUT_TOKENS = 1024
+
+
+def _safe_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def test_proxy(proxy_url: str, test_url: str) -> bool:
@@ -26,8 +52,7 @@ def test_proxy(proxy_url: str, test_url: str) -> bool:
 
 def setup_proxy_env(http_proxy: str | None, https_proxy: str | None):
     """
-    分别测试 HTTP 和 HTTPS 代理是否可用，并设置环境变量。
-    如果 HTTPS 代理不可用但 HTTP 可用，会将 HTTPS_PROXY 也指向 HTTP。
+    Test HTTP and HTTPS proxies independently and export the working ones.
     """
     test_http_url = "http://www.google.com"
     test_https_url = "https://www.google.com"
@@ -38,7 +63,7 @@ def setup_proxy_env(http_proxy: str | None, https_proxy: str | None):
         ok_http = test_proxy(http_proxy, test_http_url)
         if ok_http:
             os.environ["HTTP_PROXY"] = http_proxy
-            log.bind(tag=TAG).info(f"配置提供的Gemini HTTPS代理连通成功: {http_proxy}")
+            log.bind(tag=TAG).info(f"配置提供的Gemini HTTP代理连通成功: {http_proxy}")
         else:
             log.bind(tag=TAG).warning(f"配置提供的Gemini HTTP代理不可用: {http_proxy}")
 
@@ -48,27 +73,28 @@ def setup_proxy_env(http_proxy: str | None, https_proxy: str | None):
             os.environ["HTTPS_PROXY"] = https_proxy
             log.bind(tag=TAG).info(f"配置提供的Gemini HTTPS代理连通成功: {https_proxy}")
         else:
-            log.bind(tag=TAG).warning(
-                f"配置提供的Gemini HTTPS代理不可用: {https_proxy}"
-            )
+            log.bind(tag=TAG).warning(f"配置提供的Gemini HTTPS代理不可用: {https_proxy}")
 
-    # 如果https_proxy不可用，但http_proxy可用且能走通https，则复用http_proxy作为https_proxy
-    if ok_http and not ok_https:
-        if test_proxy(http_proxy, test_https_url):
-            os.environ["HTTPS_PROXY"] = http_proxy
-            ok_https = True
-            log.bind(tag=TAG).info(f"复用HTTP代理作为HTTPS代理: {http_proxy}")
+    if ok_http and not ok_https and test_proxy(http_proxy, test_https_url):
+        os.environ["HTTPS_PROXY"] = http_proxy
+        ok_https = True
+        log.bind(tag=TAG).info(f"复用HTTP代理作为HTTPS代理: {http_proxy}")
 
     if not ok_http and not ok_https:
         log.bind(tag=TAG).error(
-            f"Gemini 代理设置失败: HTTP 和 HTTPS 代理都不可用，请检查配置"
+            "Gemini 代理设置失败: HTTP 和 HTTPS 代理都不可用，请检查配置"
         )
         raise RuntimeError("HTTP 和 HTTPS 代理都不可用，请检查配置")
 
 
 class LLMProvider(LLMProviderBase):
     def __init__(self, cfg: Dict[str, Any]):
-        self.model_name = cfg.get("model_name", "gemini-2.0-flash")
+        self.model_names = self._normalize_model_names(
+            cfg.get("model_name", DEFAULT_MODEL_NAME)
+        )
+        if not self.model_names:
+            self.model_names = [DEFAULT_MODEL_NAME]
+        self.model_name = self.model_names[0]
         self.api_key = cfg["api_key"]
         http_proxy = cfg.get("http_proxy")
         https_proxy = cfg.get("https_proxy")
@@ -79,27 +105,42 @@ class LLMProvider(LLMProviderBase):
 
         if http_proxy or https_proxy:
             log.bind(tag=TAG).info(
-                f"检测到Gemini代理配置，开始测试代理连通性和设置代理环境..."
+                "检测到Gemini代理配置，开始测试代理连通性和设置代理环境..."
             )
             setup_proxy_env(http_proxy, https_proxy)
             log.bind(tag=TAG).info(
                 f"Gemini 代理设置成功 - HTTP: {http_proxy}, HTTPS: {https_proxy}"
             )
-        # 配置API密钥
+
         genai.configure(api_key=self.api_key)
 
-        # 设置请求超时（秒）
-        self.timeout = cfg.get("timeout", 120)  # 默认120秒
-
-        # 创建模型实例
+        self.timeout = cfg.get("timeout", 120)
         self.model = genai.GenerativeModel(self.model_name)
-
         self.gen_cfg = GenerationConfig(
-            temperature=0.7,
-            top_p=0.9,
-            top_k=40,
-            max_output_tokens=2048,
+            temperature=_safe_float(
+                cfg.get("temperature"), DEFAULT_TEMPERATURE
+            ),
+            top_p=_safe_float(cfg.get("top_p"), DEFAULT_TOP_P),
+            top_k=_safe_int(cfg.get("top_k"), DEFAULT_TOP_K),
+            max_output_tokens=_safe_int(
+                cfg.get("max_output_tokens"), DEFAULT_MAX_OUTPUT_TOKENS
+            ),
         )
+
+    @staticmethod
+    def _normalize_model_names(model_config: Any) -> List[str]:
+        if isinstance(model_config, (list, tuple)):
+            return [str(model).strip() for model in model_config if str(model).strip()]
+        if model_config is None:
+            return []
+        return [model.strip() for model in str(model_config).split(",") if model.strip()]
+
+    def _get_active_models(self) -> List[str]:
+        active_models: List[str] = []
+        for model_name in self.model_names + DEFAULT_FALLBACK_MODELS:
+            if model_name not in active_models:
+                active_models.append(model_name)
+        return active_models
 
     @staticmethod
     def _build_tools(funcs: List[Dict[str, Any]] | None):
@@ -118,30 +159,22 @@ class LLMProvider(LLMProviderBase):
             )
         ]
 
-    # Gemini文档提到，无需维护session-id，直接用dialogue拼接而成
-    def response(self, session_id, dialogue, **kwargs):
-        yield from self._generate(dialogue, None)
-
-    def response_with_functions(self, session_id, dialogue, functions=None):
-        yield from self._generate(dialogue, self._build_tools(functions))
-
     def _generate(self, dialogue, tools):
         role_map = {"assistant": "model", "user": "user"}
         contents: list = []
-        # 拼接对话
-        for m in dialogue:
-            r = m["role"]
+        for message in dialogue:
+            role = message["role"]
 
-            if r == "assistant" and "tool_calls" in m:
-                tc = m["tool_calls"][0]
+            if role == "assistant" and "tool_calls" in message:
+                tool_call = message["tool_calls"][0]
                 contents.append(
                     {
                         "role": "model",
                         "parts": [
                             {
                                 "function_call": {
-                                    "name": tc["function"]["name"],
-                                    "args": json.loads(tc["function"]["arguments"]),
+                                    "name": tool_call["function"]["name"],
+                                    "args": json.loads(tool_call["function"]["arguments"]),
                                 }
                             }
                         ],
@@ -149,65 +182,101 @@ class LLMProvider(LLMProviderBase):
                 )
                 continue
 
-            if r == "tool":
+            if role == "tool":
                 contents.append(
                     {
                         "role": "model",
-                        "parts": [{"text": str(m.get("content", ""))}],
+                        "parts": [{"text": str(message.get("content", ""))}],
                     }
                 )
                 continue
 
             contents.append(
                 {
-                    "role": role_map.get(r, "user"),
-                    "parts": [{"text": str(m.get("content", ""))}],
+                    "role": role_map.get(role, "user"),
+                    "parts": [{"text": str(message.get("content", ""))}],
                 }
             )
 
-        stream: GenerateContentResponse = self.model.generate_content(
-            contents=contents,
-            generation_config=self.gen_cfg,
-            tools=tools,
-            stream=True,
-            timeout=self.timeout,
-        )
+        last_err = None
+        for model_name in self._get_active_models():
+            try:
+                log.bind(tag=TAG).info(f"正在尝试使用模型: {model_name}")
+                model = genai.GenerativeModel(model_name)
+                stream = model.generate_content(
+                    contents=contents,
+                    generation_config=self.gen_cfg,
+                    tools=tools,
+                    stream=True,
+                    request_options={"timeout": self.timeout},
+                )
 
+                iterator = iter(stream)
+                try:
+                    first_chunk = next(iterator)
+                    yield from self._process_chunk(first_chunk, tools)
+                except StopIteration:
+                    return
+
+                for chunk in iterator:
+                    yield from self._process_chunk(chunk, tools)
+
+                self.model_name = model_name
+                self.model = model
+                self.model_names = [model_name] + [
+                    existing for existing in self.model_names if existing != model_name
+                ]
+                return
+            except Exception as exc:
+                last_err = exc
+                if "429" in str(exc) or "404" in str(exc):
+                    log.bind(tag=TAG).warning(
+                        f"模型 {model_name} 暂时不可用: {str(exc)}"
+                    )
+                    continue
+                raise
+
+        if last_err:
+            raise last_err
+
+    def response(self, session_id, dialogue, **kwargs):
+        yield from self._generate(dialogue, None)
+
+    def response_with_functions(self, session_id, dialogue, functions=None):
+        yield from self._generate(dialogue, self._build_tools(functions))
+
+    def _process_chunk(self, chunk, tools):
         try:
-            for chunk in stream:
-                cand = chunk.candidates[0]
-                for part in cand.content.parts:
-                    # a) 函数调用-通常是最后一段话才是函数调用
+            if not chunk or not chunk.candidates:
+                return
+            candidate = chunk.candidates[0]
+            if candidate.content and candidate.content.parts:
+                for part in candidate.content.parts:
                     if getattr(part, "function_call", None):
-                        fc = part.function_call
+                        function_call = part.function_call
                         yield None, [
                             SimpleNamespace(
                                 id=uuid.uuid4().hex,
                                 type="function",
                                 function=SimpleNamespace(
-                                    name=fc.name,
+                                    name=function_call.name,
                                     arguments=json.dumps(
-                                        dict(fc.args), ensure_ascii=False
+                                        dict(function_call.args), ensure_ascii=False
                                     ),
                                 ),
                             )
                         ]
-                        return
-                    # b) 普通文本
                     if getattr(part, "text", None):
                         yield part.text if tools is None else (part.text, None)
+        except Exception as exc:
+            log.bind(tag=TAG).error(f"处理 Chunk 失败: {exc}")
 
-        finally:
-            if tools is not None:
-                yield None, None  # function‑mode 结束，返回哑包
-
-    # 关闭stream，预留后续打断对话功能的功能方法，官方文档推荐打断对话要关闭上一个流，可以有效减少配额计费和资源占用
     @staticmethod
     def _safe_finish_stream(stream: GenerateContentResponse):
         if hasattr(stream, "resolve"):
-            stream.resolve()  # Gemini SDK version ≥ 0.5.0
+            stream.resolve()
         elif hasattr(stream, "close"):
-            stream.close()  # Gemini SDK version < 0.5.0
+            stream.close()
         else:
-            for _ in stream:  # 兜底耗尽
+            for _ in stream:
                 pass

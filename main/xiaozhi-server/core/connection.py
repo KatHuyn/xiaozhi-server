@@ -41,6 +41,7 @@ from config.manage_api_client import DeviceNotFoundException, DeviceBindExceptio
 from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider
 from core.utils.util import get_system_error_response
+from core.utils.language_utils import get_tool_timeout_response
 from core.utils import textUtils
 
 
@@ -169,6 +170,8 @@ class ConnectionHandler:
         self.asr_audio = []
         self.asr_audio_queue = queue.Queue()
         self.current_speaker = None  # 存储当前说话人
+        self.current_asr_language = None  # 存储最近一次ASR识别语言原始值
+        self.current_turn_language = None  # 存储当前轮对话的标准化语言code
 
         # llm相关变量
         self.dialogue = Dialogue()
@@ -535,7 +538,7 @@ class ConnectionHandler:
         # 更新上下文信息
         self.prompt_manager.update_context_info(self, self.client_ip)
         enhanced_prompt = self.prompt_manager.build_enhanced_prompt(
-            self.config["prompt"], self.device_id, self.client_ip
+            self.config["prompt"], self.device_id, self.client_ip, conn=self
         )
         if enhanced_prompt:
             self.change_system_prompt(enhanced_prompt)
@@ -1033,7 +1036,9 @@ class ConnectionHandler:
                     sentence_id=current_sentence_id,
                     sentence_type=SentenceType.MIDDLE,
                     content_type=ContentType.TEXT,
-                    content_detail=get_system_error_response(self.config),
+                    content_detail=get_system_error_response(
+                        self.config, self.current_turn_language
+                    ),
                 )
             )
             if depth == 0:
@@ -1133,7 +1138,12 @@ class ConnectionHandler:
                         )
                         # 超时时返回错误响应，避免整个流程卡死
                         tool_results.append((
-                            ActionResponse(action=Action.ERROR, result="哎呀，网络遇到点问题，请稍后再试下！"),
+                            ActionResponse(
+                                action=Action.ERROR,
+                                result=get_tool_timeout_response(
+                                    self.current_turn_language
+                                ),
+                            ),
                             tool_call_data
                         ))
                         # 上报工具调用错误

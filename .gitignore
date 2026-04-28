@@ -157,6 +157,7 @@ main/manager-web/node_modules
 .env.development
 
 # model files
+/models/
 main/xiaozhi-server/models/SenseVoiceSmall/model.pt
 main/xiaozhi-server/models/sherpa-onnx*
 /main/xiaozhi-server/audio_ref/
@@ -174,6 +175,7 @@ main/manager-api/.vscode
 # Ignore webpack cache directory
 main/manager-web/.webpack_cache/
 main/xiaozhi-server/mysql
+/mysql/
 uploadfile
 *.json
 .vscode

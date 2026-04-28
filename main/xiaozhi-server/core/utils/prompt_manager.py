@@ -10,6 +10,11 @@ if TYPE_CHECKING:
     from core.connection import ConnectionHandler
 from config.logger import setup_logging
 from jinja2 import Template
+from core.utils.language_utils import (
+    get_connection_language,
+    get_default_reply_language,
+    get_prompt_language_name,
+)
 
 TAG = __name__
 
@@ -174,11 +179,18 @@ class PromptManager:
             from plugins_func.register import ActionResponse
 
             # 调用get_weather函数
-            result = get_weather(conn, location=location, lang="zh_CN")
+            requested_lang = get_connection_language(
+                conn, default=get_default_reply_language(self.config)
+            )
+            result = get_weather(conn, location=location, lang=requested_lang)
             if isinstance(result, ActionResponse):
-                weather_report = result.result
-                self.cache_manager.set(self.CacheType.WEATHER, location, weather_report)
-                return weather_report
+                weather_report = result.result or result.response
+                if weather_report:
+                    self.cache_manager.set(
+                        self.CacheType.WEATHER, location, weather_report
+                    )
+                    return weather_report
+                return ""
             return "天气信息获取失败"
 
         except Exception as e:
@@ -224,7 +236,13 @@ class PromptManager:
             self.logger.bind(tag=TAG).error(f"更新上下文信息失败: {e}")
 
     def build_enhanced_prompt(
-        self, user_prompt: str, device_id: str, client_ip: str = None, *args, **kwargs
+        self,
+        user_prompt: str,
+        device_id: str,
+        client_ip: str = None,
+        conn: "ConnectionHandler" = None,
+        *args,
+        **kwargs,
     ) -> str:
         """构建增强的系统提示词"""
         if not self.base_prompt_template:
@@ -251,14 +269,30 @@ class PromptManager:
                         or ""
                     )
 
-            # 获取TTS选择的语言，默认值为中文
-            language = (
+            # 获取TTS选择的语言；如果配置为“same as the user”，则提供明确的语言策略给提示词模板
+            raw_language = (
                 self.config.get("TTS", {})
                 .get(self.config.get("selected_module", {}).get("TTS", ""), {})
                 .get("language")
-                or "中文"
+                or ""
             )
-            self.logger.bind(tag=TAG).debug(f"获取到选择的语言: {language}")
+            normalized_language = str(raw_language).strip().lower()
+            fallback_language_code = get_default_reply_language(self.config)
+            fallback_language = get_prompt_language_name(
+                fallback_language_code, fallback_language_code
+            )
+            language = (
+                "用户最后一句话的语言"
+                if normalized_language == "same as the user"
+                else fallback_language
+            )
+            current_user_language = get_prompt_language_name(
+                get_connection_language(conn, default=fallback_language_code),
+                fallback_language_code,
+            )
+            self.logger.bind(tag=TAG).debug(
+                f"获取到选择的语言: raw={raw_language}, language={language}, fallback={fallback_language}"
+            )
 
             # 替换模板变量
             template = Template(self.base_prompt_template)
@@ -275,6 +309,8 @@ class PromptManager:
                 client_ip=client_ip,
                 dynamic_context=self.context_data,
                 language=language,
+                current_user_language=current_user_language,
+                fallback_language=fallback_language,
                 *args,
                 **kwargs,
             )

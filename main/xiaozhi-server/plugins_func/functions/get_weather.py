@@ -1,9 +1,16 @@
+from typing import TYPE_CHECKING
+
 import requests
 from bs4 import BeautifulSoup
+
 from config.logger import setup_logging
-from plugins_func.register import register_function, ToolType, ActionResponse, Action
+from core.utils.language_utils import (
+    DEFAULT_LANGUAGE_CODE,
+    get_language_family,
+    normalize_language_code,
+)
 from core.utils.util import get_ip_info
-from typing import TYPE_CHECKING
+from plugins_func.register import Action, ActionResponse, ToolType, register_function
 
 if TYPE_CHECKING:
     from core.connection import ConnectionHandler
@@ -16,20 +23,18 @@ GET_WEATHER_FUNCTION_DESC = {
     "function": {
         "name": "get_weather",
         "description": (
-            "获取某个地点的天气，用户应提供一个位置，比如用户说杭州天气，参数为：杭州。"
-            "如果用户说的是省份，默认用省会城市。如果用户说的不是省份或城市而是一个地名，默认用该地所在省份的省会城市。"
-            "如果用户没有指明地点，说“天气怎么样”，”今天天气如何“，location参数为空"
+            "获取天气信息。用户可以提供城市或省份；如果未提供位置，则默认使用用户当前位置。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "location": {
                     "type": "string",
-                    "description": "地点名，例如杭州。可选参数，如果不提供则不传",
+                    "description": "地点名称，例如杭州。可选参数。",
                 },
                 "lang": {
                     "type": "string",
-                    "description": "返回用户使用的语言code，例如zh_CN/zh_HK/en_US/ja_JP等，默认zh_CN",
+                    "description": "返回语言代码，例如 zh_CN、en_US、vi_VN。",
                 },
             },
             "required": ["lang"],
@@ -44,7 +49,7 @@ HEADERS = {
     )
 }
 
-# 天气代码 https://dev.qweather.com/docs/resource/icons/#weather-icons
+# 天气代码: https://dev.qweather.com/docs/resource/icons/#weather-icons
 WEATHER_CODE_MAP = {
     "100": "晴",
     "101": "多云",
@@ -110,20 +115,218 @@ WEATHER_CODE_MAP = {
     "999": "未知",
 }
 
+WEATHER_TEXT_TRANSLATIONS = {
+    "晴": {"vi": "trời nắng", "en": "sunny"},
+    "多云": {"vi": "nhiều mây", "en": "cloudy"},
+    "少云": {"vi": "ít mây", "en": "partly cloudy"},
+    "晴间多云": {"vi": "nắng có mây", "en": "mostly sunny"},
+    "阴": {"vi": "âm u", "en": "overcast"},
+    "阵雨": {"vi": "mưa rào", "en": "showers"},
+    "强阵雨": {"vi": "mưa rào mạnh", "en": "heavy showers"},
+    "雷阵雨": {"vi": "mưa giông", "en": "thunderstorms"},
+    "小雨": {"vi": "mưa nhỏ", "en": "light rain"},
+    "中雨": {"vi": "mưa vừa", "en": "moderate rain"},
+    "大雨": {"vi": "mưa to", "en": "heavy rain"},
+    "暴雨": {"vi": "mưa rất to", "en": "rainstorm"},
+    "小雪": {"vi": "tuyết nhẹ", "en": "light snow"},
+    "中雪": {"vi": "tuyết vừa", "en": "moderate snow"},
+    "大雪": {"vi": "tuyết dày", "en": "heavy snow"},
+    "雨夹雪": {"vi": "mưa tuyết", "en": "sleet"},
+    "雾": {"vi": "có sương mù", "en": "foggy"},
+    "霾": {"vi": "có mù khói", "en": "hazy"},
+    "扬沙": {"vi": "có cát bay", "en": "blowing sand"},
+    "浮尘": {"vi": "bụi lơ lửng", "en": "dusty"},
+    "热": {"vi": "trời nóng", "en": "hot"},
+    "冷": {"vi": "trời lạnh", "en": "cold"},
+}
+
+CURRENT_METRIC_LABELS = {
+    "温度": {"vi": "Nhiệt độ", "en": "Temperature", "zh": "温度"},
+    "体感温度": {"vi": "Cảm giác như", "en": "Feels like", "zh": "体感温度"},
+    "相对湿度": {"vi": "Độ ẩm", "en": "Humidity", "zh": "相对湿度"},
+    "湿度": {"vi": "Độ ẩm", "en": "Humidity", "zh": "湿度"},
+    "风向": {"vi": "Gió", "en": "Wind", "zh": "风向"},
+    "风力等级": {"vi": "Cấp gió", "en": "Wind force", "zh": "风力等级"},
+    "风力": {"vi": "Cấp gió", "en": "Wind force", "zh": "风力"},
+}
+
+
+def _lang_family(lang: str | None) -> str:
+    return get_language_family(lang, default="zh")
+
+
+def _resolve_weather_lang(requested_lang: str | None) -> str:
+    return normalize_language_code(requested_lang, default=DEFAULT_LANGUAGE_CODE)
+
+
+def _classify_weather_error(detail: str | None) -> str:
+    lowered = (detail or "").casefold()
+    if any(token in lowered for token in ("auth", "token", "key", "host")):
+        return "auth"
+    if any(token in lowered for token in ("timeout", "tempor", "connect", "network")):
+        return "network"
+    return "service"
+
+
+def _build_weather_error_response(
+    lang: str, reason: str, location: str | None = None
+) -> str:
+    family = _lang_family(lang)
+    place_hint = location or "that location"
+
+    if family == "vi":
+        if reason == "auth":
+            return "Mình chưa lấy được dữ liệu thời tiết vì cấu hình API thời tiết đang lỗi. Bạn kiểm tra lại api_key và api_host nhé."
+        if reason == "network":
+            return "Mình chưa kết nối được dịch vụ thời tiết lúc này. Bạn thử lại sau nhé."
+        if reason == "not_found":
+            return f"Mình chưa tìm thấy địa điểm thời tiết phù hợp cho {place_hint}. Bạn thử nói rõ tên thành phố hoặc tỉnh giúp mình nhé."
+        return "Mình chưa lấy được thông tin thời tiết lúc này. Bạn thử lại sau nhé."
+
+    if family == "en":
+        if reason == "auth":
+            return "I could not fetch the weather because the weather API is misconfigured. Please check the api_key and api_host."
+        if reason == "network":
+            return "I could not reach the weather service right now. Please try again later."
+        if reason == "not_found":
+            return f"I could not find a weather location for {place_hint}. Please try a clearer city or province name."
+        return "I could not get the weather right now. Please try again later."
+
+    if reason == "auth":
+        return "暂时无法获取天气信息，天气服务的 api_key 或 api_host 配置有误，请检查后再试。"
+    if reason == "network":
+        return "暂时无法连接天气服务，请稍后再试。"
+    if reason == "not_found":
+        return f"没有找到与 {place_hint} 相关的天气地点，请尝试更明确的城市或省份名称。"
+    return "暂时无法获取天气信息，请稍后再试。"
+
+
+def _translate_weather_text(text: str, lang: str) -> str:
+    family = _lang_family(lang)
+    if family == "zh":
+        return text
+
+    translated = WEATHER_TEXT_TRANSLATIONS.get(text, {})
+    return translated.get(family, text)
+
+
+def _pick_current_metrics(current_basic: dict) -> list[tuple[str, str]]:
+    ordered_keys = ["温度", "体感温度", "相对湿度", "湿度", "风向", "风力等级", "风力"]
+    selected = []
+    for key in ordered_keys:
+        value = current_basic.get(key)
+        if value and value != "0":
+            selected.append((key, value))
+        if len(selected) >= 3:
+            break
+    return selected
+
+
+def _build_weather_success_response(
+    lang: str,
+    city_name: str,
+    current_abstract: str,
+    current_basic: dict,
+    temps_list: list[tuple[str, str, str | None, str | None]],
+) -> str:
+    family = _lang_family(lang)
+    weather_text = _translate_weather_text(current_abstract, lang)
+    metrics = _pick_current_metrics(current_basic)
+    today_forecast = temps_list[0] if temps_list else None
+
+    if family == "vi":
+        parts = [f"Thời tiết ở {city_name} hiện tại {weather_text}."]
+        for key, value in metrics:
+            label = CURRENT_METRIC_LABELS.get(key, {}).get("vi", key)
+            parts.append(f"{label} {value}.")
+        if today_forecast:
+            date, weather, high, low = today_forecast
+            forecast_weather = _translate_weather_text(weather, lang)
+            if low and high:
+                parts.append(
+                    f"Dự báo {date}: {forecast_weather}, nhiệt độ từ {low} đến {high}."
+                )
+            else:
+                parts.append(f"Dự báo {date}: {forecast_weather}.")
+        return " ".join(parts)
+
+    if family == "en":
+        parts = [f"The weather in {city_name} is currently {weather_text}."]
+        for key, value in metrics:
+            label = CURRENT_METRIC_LABELS.get(key, {}).get("en", key)
+            parts.append(f"{label}: {value}.")
+        if today_forecast:
+            date, weather, high, low = today_forecast
+            forecast_weather = _translate_weather_text(weather, lang)
+            if low and high:
+                parts.append(
+                    f"For {date}, expect {forecast_weather} with temperatures from {low} to {high}."
+                )
+            else:
+                parts.append(f"For {date}, expect {forecast_weather}.")
+        return " ".join(parts)
+
+    parts = [f"{city_name}当前天气{current_abstract}。"]
+    for key, value in metrics:
+        label = CURRENT_METRIC_LABELS.get(key, {}).get("zh", key)
+        parts.append(f"{label}{value}。")
+    if today_forecast:
+        date, weather, high, low = today_forecast
+        if low and high:
+            parts.append(f"{date}预报{weather}，气温{low}到{high}。")
+        else:
+            parts.append(f"{date}预报{weather}。")
+    return "".join(parts)
+
 
 def fetch_city_info(location, api_key, api_host):
-    url = f"https://{api_host}/geo/v2/city/lookup?key={api_key}&location={location}&lang=zh"
-    response = requests.get(url, headers=HEADERS).json()
-    if response.get("error") is not None:
-        logger.bind(tag=TAG).error(
-            f"获取天气失败，原因：{response.get('error', {}).get('detail')}"
-        )
-        return None
-    return response.get("location", [])[0] if response.get("location") else None
+    url = (
+        f"https://{api_host}/geo/v2/city/lookup"
+        f"?key={api_key}&location={location}&lang=zh"
+    )
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+    except requests.HTTPError as exc:
+        status_code = getattr(exc.response, "status_code", None)
+        logger.bind(tag=TAG).error(f"获取天气失败，原因：{exc}")
+        if status_code in {401, 403}:
+            return None, "auth", str(exc)
+        return None, "network", str(exc)
+    except requests.RequestException as exc:
+        logger.bind(tag=TAG).error(f"获取天气失败，原因：{exc}")
+        return None, "network", str(exc)
+    except ValueError as exc:
+        logger.bind(tag=TAG).error(f"获取天气失败，原因：{exc}")
+        return None, "service", str(exc)
+
+    error = payload.get("error")
+    detail = None
+    if isinstance(error, dict):
+        detail = error.get("detail") or error.get("message")
+    elif error:
+        detail = str(error)
+
+    code = str(payload.get("code") or "")
+    if detail or (code and code != "200"):
+        detail = detail or payload.get("message") or code
+        logger.bind(tag=TAG).error(f"获取天气失败，原因：{detail}")
+        return None, _classify_weather_error(detail), detail
+
+    locations = payload.get("location") or []
+    if not locations:
+        return None, "not_found", None
+
+    return locations[0], None, None
 
 
 def fetch_weather_page(url):
-    response = requests.get(url, headers=HEADERS)
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=15)
+    except requests.RequestException as exc:
+        logger.bind(tag=TAG).error(f"获取天气页面失败，原因：{exc}")
+        return None
     return BeautifulSoup(response.text, "html.parser") if response.ok else None
 
 
@@ -131,9 +334,7 @@ def parse_weather_info(soup):
     city_name = soup.select_one("h1.c-submenu__location").get_text(strip=True)
 
     current_abstract = soup.select_one(".c-city-weather-current .current-abstract")
-    current_abstract = (
-        current_abstract.get_text(strip=True) if current_abstract else "未知"
-    )
+    current_abstract = current_abstract.get_text(strip=True) if current_abstract else "未知"
 
     current_basic = {}
     for item in soup.select(
@@ -145,7 +346,7 @@ def parse_weather_info(soup):
             current_basic[key] = value
 
     temps_list = []
-    for row in soup.select(".city-forecast-tabs__row")[:7]:  # 取前7天的数据
+    for row in soup.select(".city-forecast-tabs__row")[:7]:
         date = row.select_one(".date-bg .date").get_text(strip=True)
         weather_code = (
             row.select_one(".date-bg .icon")["src"].split("/")[-1].split(".")[0]
@@ -160,24 +361,21 @@ def parse_weather_info(soup):
 
 @register_function("get_weather", GET_WEATHER_FUNCTION_DESC, ToolType.SYSTEM_CTL)
 def get_weather(conn: "ConnectionHandler", location: str = None, lang: str = "zh_CN"):
-    from core.utils.cache.manager import cache_manager, CacheType
+    from core.utils.cache.manager import CacheType, cache_manager
 
+    effective_lang = _resolve_weather_lang(lang)
     weather_config = conn.config.get("plugins", {}).get("get_weather", {})
     api_host = weather_config.get("api_host", "mj7p3y7naa.re.qweatherapi.com")
     api_key = weather_config.get("api_key", "a861d0d5e7bf4ee1a83d9a9e4f96d4da")
     default_location = weather_config.get("default_location", "广州")
     client_ip = conn.client_ip
 
-    # 优先使用用户提供的location参数
     if not location:
-        # 通过客户端IP解析城市
         if client_ip:
-            # 先从缓存获取IP对应的城市信息
             cached_ip_info = cache_manager.get(CacheType.IP_INFO, client_ip)
             if cached_ip_info:
                 location = cached_ip_info.get("city")
             else:
-                # 缓存未命中，调用API获取
                 ip_info = get_ip_info(client_ip, logger)
                 if ip_info:
                     cache_manager.set(CacheType.IP_INFO, client_ip, ip_info)
@@ -186,43 +384,48 @@ def get_weather(conn: "ConnectionHandler", location: str = None, lang: str = "zh
             if not location:
                 location = default_location
         else:
-            # 若无IP，使用默认位置
             location = default_location
-    # 尝试从缓存获取完整天气报告
-    weather_cache_key = f"full_weather_{location}_{lang}"
+
+    weather_cache_key = f"full_weather_{location}_{effective_lang}"
     cached_weather_report = cache_manager.get(CacheType.WEATHER, weather_cache_key)
     if cached_weather_report:
-        return ActionResponse(Action.REQLLM, cached_weather_report, None)
-
-    # 缓存未命中，获取实时天气数据
-    city_info = fetch_city_info(location, api_key, api_host)
-    if not city_info:
         return ActionResponse(
-            Action.REQLLM, f"未找到相关的城市: {location}，请确认地点是否正确", None
+            Action.RESPONSE,
+            result=cached_weather_report,
+            response=cached_weather_report,
         )
+
+    city_info, error_reason, _ = fetch_city_info(location, api_key, api_host)
+    if not city_info:
+        message = _build_weather_error_response(
+            effective_lang, error_reason or "not_found", location
+        )
+        return ActionResponse(Action.RESPONSE, result=message, response=message)
+
     soup = fetch_weather_page(city_info["fxLink"])
     if not soup:
-        return ActionResponse(Action.REQLLM, None, "请求失败")
-    city_name, current_abstract, current_basic, temps_list = parse_weather_info(soup)
+        message = _build_weather_error_response(effective_lang, "service", location)
+        return ActionResponse(Action.RESPONSE, result=message, response=message)
 
-    weather_report = f"您查询的位置是：{city_name}\n\n当前天气: {current_abstract}\n"
+    try:
+        city_name, current_abstract, current_basic, temps_list = parse_weather_info(soup)
+    except Exception as exc:
+        logger.bind(tag=TAG).error(f"解析天气页面失败，原因：{exc}")
+        message = _build_weather_error_response(effective_lang, "service", location)
+        return ActionResponse(Action.RESPONSE, result=message, response=message)
 
-    # 添加有效的当前天气参数
-    if current_basic:
-        weather_report += "详细参数：\n"
-        for key, value in current_basic.items():
-            if value != "0":  # 过滤无效值
-                weather_report += f"  · {key}: {value}\n"
+    weather_report = _build_weather_success_response(
+        effective_lang,
+        city_name,
+        current_abstract,
+        current_basic,
+        temps_list,
+    )
 
-    # 添加7天预报
-    weather_report += "\n未来7天预报：\n"
-    for date, weather, high, low in temps_list:
-        weather_report += f"{date}: {weather}，气温 {low}~{high}\n"
-
-    # 提示语
-    weather_report += "\n（如需某一天的具体天气，请告诉我日期）"
-
-    # 缓存完整的天气报告
     cache_manager.set(CacheType.WEATHER, weather_cache_key, weather_report)
 
-    return ActionResponse(Action.REQLLM, weather_report, None)
+    return ActionResponse(
+        Action.RESPONSE,
+        result=weather_report,
+        response=weather_report,
+    )
